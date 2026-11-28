@@ -165,6 +165,9 @@ type elicitRelay struct {
 	slot   string
 	canAsk bool
 	cancel context.CancelFunc
+	// application: the call's questions go to an application's handler
+	// (WithElicitationHandler), so only ones known to be its are relayed.
+	application bool
 
 	mu    sync.Mutex
 	seq   int
@@ -207,6 +210,12 @@ func (c *Client) relayFor(id any, known bool) *elicitRelay {
 	}
 	if len(c.elicitRelays) == 1 {
 		for _, r := range c.elicitRelays {
+			// Never guess for a call whose questions go to an application's
+			// own user (WithElicitationHandler): a question that is not
+			// clearly theirs must not reach them. It is answered cancel.
+			if r.application {
+				return nil
+			}
 			return r
 		}
 	}
@@ -311,7 +320,8 @@ func (c *Client) sendWithInput(ctx context.Context, req *MCPRequest, resp *MCPRe
 
 	if open == nil {
 		callCtx, cancel := context.WithCancel(ctx)
-		relay := &elicitRelay{ctx: ctx, slot: slot, canAsk: canAsk, cancel: cancel}
+		relay := &elicitRelay{ctx: ctx, slot: slot, canAsk: canAsk, cancel: cancel,
+			application: run == nil && applicationElicitationFrom(ctx) != nil}
 		untrack := c.trackRelay(cur.ID, relay)
 		err := c.sendRequest(callCtx, &cur, resp, respHeaders)
 		untrack()

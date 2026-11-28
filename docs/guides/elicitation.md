@@ -187,6 +187,11 @@ returns `ErrElicitationUnsupported` when there will be no retry to carry it
 to (2025-x, or a client that declared no elicitation); `Recall` then reports
 false, so the code above simply does the work each time.
 
+Kept values are a cache, not a record: until the state expires, a client can
+send an earlier round's `requestState` back, and with it earlier kept values.
+Never let a recalled value authorize something on its own (a one-time token,
+a confirmation, a price the user must not change).
+
 **What the library enforces:**
 
 - The client is only asked when the request's `_meta` `clientCapabilities`
@@ -226,6 +231,14 @@ server.SetRequestStateKey(secret) // 32 random bytes or more, the same on every 
 
 With that, a 2026-07-28 retry can land on any instance; no sticky routing is
 needed.
+
+**Cleaning up.** On 2025-x over HTTP the server keeps, per session, what the
+client declared at `initialize`, and its resource subscriptions. A session
+that ends with `DELETE` drops them at once; one that just goes away is
+swept once idle: two hours without a request and no GET stream open (one
+hour for subscriptions). The sweep runs on a timer only while there is
+something to sweep; after `Shutdown`, a server still serving 2025-x clients
+sweeps as new sessions arrive instead.
 
 ## Errors
 
@@ -294,6 +307,69 @@ Details:
   2025-x remote's `sampling/createMessage` or `roots/list` is answered with
   Method not found, and a 2026-07-28 remote asking for either fails the call
   with `ErrInputRequired`.
+
+## Asking an application that calls tools in-process
+
+An application that runs tools itself through `CallTool` (a chat UI running
+the model's tool calls, say) has no client to ask. `CallToolWithInput` lets it
+be asked as a 2026-07-28 client is: when the tool calls `Elicit`, the call
+ends with an `InputRequired` instead of a result, and the application asks
+its user and calls again with the answers.
+
+```go
+resp, need, err := server.CallToolWithInput(ctx, name, args, nil)
+for err == nil && need != nil {
+    answers := map[string]*mcp.ElicitResult{}
+    for key, q := range need.Requests {
+        answers[key] = askUser(q.Message, q.Schema) // accept, decline or cancel
+    }
+    resp, need, err = server.CallToolWithInput(ctx, name, args,
+        &mcp.ToolInput{Responses: answers, State: need.State})
+}
+```
+
+The tool runs again from the top on each call, as on 2026-07-28 (use
+`Remember` for work worth keeping). A federated remote's questions arrive
+the same way, whichever era the remote speaks. As a client would, answer
+with complete values; properties an accepted answer leaves out that have a
+default are filled with it.
+
+`State` is bound to the tool name and arguments, to in-process calls (an MCP
+client's `tools/call` refuses it, and `CallToolWithInput` refuses an MCP
+client's), and to the user; it expires after `SetRequestStateTTL`. Answers
+or a `State` that fail a check are an error wrapping
+`ErrInvalidElicitationResult`. The state round-trips through the
+application, so it may hold it anywhere, a browser included, but only the
+user it belongs to should get it.
+
+**Name the user.** The user is ctx's `TokenInfo` Subject (`WithTokenInfo`),
+or, for an application with its own logins, the one given with
+`WithInputPrincipal(ctx, userID)`. With neither, the state is bound to no
+user and anyone holding it can answer with it, so a multi-user application
+must set one. Plain `CallTool` is unchanged: a tool it runs cannot ask.
+
+### Answering while the call waits
+
+An application that can ask its user while the call is still running (a
+server-side tool loop streaming to a browser, say) can answer directly
+instead: attach an `ElicitationHandler` to the call's context.
+
+```go
+ctx = mcp.WithElicitationHandler(ctx, func(ctx context.Context, req mcp.ElicitationRequest) (*mcp.ElicitResult, error) {
+    return askInBrowser(ctx, req.Message, req.Schema) // waits for the user
+})
+resp, err := server.CallTool(ctx, name, args)
+```
+
+`Elicit` calls the handler and waits, so the tool runs once; federated
+remotes' questions arrive the same way, and `ElicitationSupported` is true.
+Defaults fill properties the answer leaves out, the answer is checked
+against the schema, and an error from the handler (`ErrElicitationTimeout`,
+say) is returned from `Elicit`. The handler's context ends after
+`DefaultElicitationTimeout` when the call's own has no deadline, and the
+handler must return when it does. Inside a request from an MCP client, the
+client is asked, never the handler. A remote server's question that can't be
+tied to a call is answered `cancel` rather than put to the handler's user.
 
 ## Answering elicitation in a Client
 

@@ -839,18 +839,21 @@ func TestElicitLegacyStdio_ConcurrentRequests(t *testing.T) {
 	h.next(t, 2*time.Second)
 	h.send(t, `{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"ask","arguments":{}}}`)
 	h.send(t, `{"jsonrpc":"2.0","id":"b","method":"tools/call","params":{"name":"ask","arguments":{}}}`)
-	for i := 0; i < 2; i++ {
-		var req map[string]any
-		json.Unmarshal([]byte(h.next(t, 2*time.Second)), &req)
-		id, _ := json.Marshal(req["id"])
-		name := fmt.Sprintf("n%d", i)
-		h.send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"action":"accept","content":{"name":%q}}}`, id, name))
-	}
+	// Questions and results arrive in any order: a call answered first may
+	// finish before the other call's question is sent.
 	got := map[string]bool{}
-	for i := 0; i < 2; i++ {
-		var resp map[string]any
-		json.Unmarshal([]byte(h.next(t, 2*time.Second)), &resp)
-		text, _ := toolText(t, resp)
+	asked := 0
+	for len(got) < 2 {
+		var msg map[string]any
+		json.Unmarshal([]byte(h.next(t, 2*time.Second)), &msg)
+		if msg["method"] == "elicitation/create" {
+			id, _ := json.Marshal(msg["id"])
+			name := fmt.Sprintf("n%d", asked)
+			asked++
+			h.send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"action":"accept","content":{"name":%q}}}`, id, name))
+			continue
+		}
+		text, _ := toolText(t, msg)
 		got[text] = true
 	}
 	if !got["accept n0"] || !got["accept n1"] {

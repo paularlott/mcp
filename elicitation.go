@@ -245,6 +245,9 @@ func Elicit(ctx context.Context, form ElicitForm) (*ElicitResult, error) {
 func ElicitAll(ctx context.Context, forms ...ElicitForm) ([]*ElicitResult, error) {
 	run := elicitationFrom(ctx)
 	if run == nil {
+		if fn := applicationElicitationFrom(ctx); fn != nil {
+			return elicitApplication(ctx, fn, forms)
+		}
 		return nil, ErrElicitationUnsupported
 	}
 	if len(forms) == 0 {
@@ -266,7 +269,7 @@ func ElicitAll(ctx context.Context, forms ...ElicitForm) ([]*ElicitResult, error
 func ElicitationSupported(ctx context.Context) bool {
 	run := elicitationFrom(ctx)
 	if run == nil {
-		return false
+		return applicationElicitationFrom(ctx) != nil
 	}
 	if run.mrtr != nil {
 		return formElicitationDeclared(run.mrtr.caps)
@@ -286,6 +289,12 @@ func ElicitationSupported(ctx context.Context) bool {
 // back with every retry. It lasts for the rest of the request's rounds and
 // is dropped once the request completes; Remember under the same name again
 // to replace it.
+//
+// It is a cache, not a record: until the State expires, a client can send an
+// earlier round's State back, and with it earlier kept values. Never let a
+// recalled value authorize something on its own (a one-time token, a
+// confirmation, a price the user must not change); look such things up again,
+// or check them, before acting on them.
 //
 // It returns ErrElicitationUnsupported when there will be no retry to carry
 // it to: a 2025-x request (which elicits mid-call), a 2026-07-28 client that
@@ -506,6 +515,23 @@ func formElicitationDeclared(caps map[string]any) bool {
 
 // parseElicitResult decodes and checks a client's ElicitResult: action is
 // one of the three, and accepted content conforms to the form's schema.
+// withAnswerDefaults returns raw, an accepted answer, with the properties of
+// schema it leaves out that have a default filled in; anything else as is.
+func withAnswerDefaults(raw json.RawMessage, schema map[string]any) json.RawMessage {
+	var wire struct {
+		Action  string         `json:"action"`
+		Content map[string]any `json:"content"`
+	}
+	if json.Unmarshal(raw, &wire) != nil || wire.Action != string(ElicitAccept) {
+		return raw
+	}
+	out, err := json.Marshal(map[string]any{"action": wire.Action, "content": withSchemaDefaults(schema, wire.Content)})
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 func parseElicitResult(raw json.RawMessage, f preparedForm) (*ElicitResult, error) {
 	var wire struct {
 		Action  string          `json:"action"`
@@ -641,24 +667,15 @@ func (s *Server) httpPeerScope(r *http.Request) string {
 
 // recordHTTPPeer remembers what an HTTP initialize declared, for elicitation
 // on that session's later requests. Only sessions whose client declared
-// elicitation are kept, and idle entries are swept here.
+// elicitation are kept; the janitor drops idle ones.
 func (s *Server) recordHTTPPeer(scope, version string, caps map[string]any) {
 	if scope == "" {
 		return // no session: see httpPeerScope
 	}
 	s.peersMu.Lock()
-	defer s.peersMu.Unlock()
-	now := time.Now()
-	for k, p := range s.peers {
-		p.mu.Lock()
-		idle := now.Sub(p.seen) > httpPeerIdle && len(p.pending) == 0
-		p.mu.Unlock()
-		if idle {
-			delete(s.peers, k)
-		}
-	}
 	if _, declared := caps["elicitation"]; !declared {
 		delete(s.peers, scope)
+		s.peersMu.Unlock()
 		return
 	}
 	if s.peers == nil {
@@ -670,6 +687,45 @@ func (s *Server) recordHTTPPeer(scope, version string, caps map[string]any) {
 		s.peers[scope] = p
 	}
 	p.record(version, caps)
+	s.peersMu.Unlock()
+	s.armJanitor() // sweeps the entry once the session goes idle
+}
+
+// touchHTTPPeer marks a session's peer as in use: every request of a valid
+// session calls it (checkSession), so a quiet but live session keeps it.
+func (s *Server) touchHTTPPeer(scope string) {
+	if scope == "" {
+		return
+	}
+	s.peersMu.Lock()
+	p := s.peers[scope]
+	s.peersMu.Unlock()
+	if p != nil {
+		p.mu.Lock()
+		p.seen = time.Now()
+		p.mu.Unlock()
+	}
+}
+
+// sweepHTTPPeers drops the peers of sessions idle for httpPeerIdle, with no
+// request awaiting an answer and no GET stream open, and reports how many
+// are left.
+func (s *Server) sweepHTTPPeers(now time.Time) int {
+	streaming := s.notifications.streamingSessions()
+	s.peersMu.Lock()
+	defer s.peersMu.Unlock()
+	for k, p := range s.peers {
+		if streaming[k] {
+			continue
+		}
+		p.mu.Lock()
+		idle := now.Sub(p.seen) > httpPeerIdle && len(p.pending) == 0
+		p.mu.Unlock()
+		if idle {
+			delete(s.peers, k)
+		}
+	}
+	return len(s.peers)
 }
 
 func (s *Server) httpPeer(scope string) *clientPeer {
@@ -816,8 +872,11 @@ type mrtrElicitation struct {
 	digest    string
 	principal string
 	caps      map[string]any
-	carried   map[string]json.RawMessage // answers of earlier rounds, from verified requestState
-	responses map[string]json.RawMessage // this retry's inputResponses
+	// fillDefaults: an in-process caller's accepted answers get the schema's
+	// defaults for what they leave out, as the Client does for a server.
+	fillDefaults bool
+	carried      map[string]json.RawMessage // answers of earlier rounds, from verified requestState
+	responses    map[string]json.RawMessage // this retry's inputResponses
 	// carriedSlots are federated calls' slots from verified requestState.
 	carriedSlots map[string]json.RawMessage
 
@@ -842,6 +901,9 @@ func (m *mrtrElicitation) elicit(forms []preparedForm) ([]*ElicitResult, error) 
 		if !ok {
 			missing = append(missing, f)
 			continue
+		}
+		if m.fillDefaults {
+			raw = withAnswerDefaults(raw, f.schema)
 		}
 		res, err := parseElicitResult(raw, f)
 		if err != nil {
@@ -933,6 +995,12 @@ func salientDigest(params map[string]any) string {
 // malformed inputResponses, or a requestState that fails verification, is
 // an Invalid params error.
 func (s *Server) newMRTR(ctx context.Context, method string, raw json.RawMessage) (*mrtrElicitation, *MCPError) {
+	return s.newMRTRFor(ctx, method, raw, ClientCapabilitiesFromContext(ctx), principalOf(ctx), false)
+}
+
+// newMRTRFor is newMRTR with the caller's capabilities and principal given,
+// and fillDefaults set for an in-process caller (CallToolWithInput).
+func (s *Server) newMRTRFor(ctx context.Context, method string, raw json.RawMessage, caps map[string]any, principal string, fillDefaults bool) (*mrtrElicitation, *MCPError) {
 	invalid := func(msg, details string) *MCPError {
 		return &MCPError{Code: ErrorCodeInvalidParams, Message: msg, Data: map[string]any{"details": details}}
 	}
@@ -947,10 +1015,7 @@ func (s *Server) newMRTR(ctx context.Context, method string, raw json.RawMessage
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &wire)
 	}
-	m := &mrtrElicitation{s: s, method: method, digest: salientDigest(params), caps: ClientCapabilitiesFromContext(ctx)}
-	if info := TokenInfoFromContext(ctx); info != nil {
-		m.principal = info.Subject
-	}
+	m := &mrtrElicitation{s: s, method: method, digest: salientDigest(params), caps: caps, principal: principal, fillDefaults: fillDefaults}
 	if _, present := params["inputResponses"]; present {
 		if json.Unmarshal(wire.InputResponses, &m.responses) != nil || m.responses == nil {
 			return nil, invalid("Invalid params", "inputResponses must be an object")
