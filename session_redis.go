@@ -34,7 +34,11 @@ package mcp
 //	server.SetSessionManager(sessionMgr)
 
 /*
-import "github.com/redis/go-redis/v9"
+import (
+	"encoding/json"
+
+	"github.com/redis/go-redis/v9"
+)
 
 type RedisSessionManager struct {
 	client      *redis.Client
@@ -58,6 +62,12 @@ func (m *RedisSessionManager) generateSessionID() (string, error) {
 }
 
 func (m *RedisSessionManager) CreateSession(ctx context.Context, protocolVersion string, showAll bool) (string, error) {
+	return m.CreateSessionWithCapabilities(ctx, protocolVersion, showAll, nil)
+}
+
+// CreateSessionWithCapabilities is CreateSession that also keeps the client's
+// elicitation capability (SessionCapabilityStore).
+func (m *RedisSessionManager) CreateSessionWithCapabilities(ctx context.Context, protocolVersion string, showAll bool, capabilities map[string]any) (string, error) {
 	sessionID, err := m.generateSessionID()
 	if err != nil {
 		return "", err
@@ -72,6 +82,13 @@ func (m *RedisSessionManager) CreateSession(ctx context.Context, protocolVersion
 	pipe.Set(ctx, key, time.Now().Unix(), m.sessionTTL)
 	pipe.Set(ctx, protoKey, protocolVersion, m.sessionTTL)
 	pipe.Set(ctx, showAllKey, showAll, m.sessionTTL)
+	if caps := sessionCapabilities(capabilities); caps != nil {
+		raw, err := json.Marshal(caps)
+		if err != nil {
+			return "", fmt.Errorf("failed to encode session capabilities: %w", err)
+		}
+		pipe.Set(ctx, fmt.Sprintf("mcp:session:%s:caps", sessionID), raw, m.sessionTTL)
+	}
 
 	if _, err := pipe.Exec(ctx); err != nil {
 		return "", fmt.Errorf("failed to create session in Redis: %w", err)
@@ -93,9 +110,15 @@ func (m *RedisSessionManager) ValidateSession(ctx context.Context, sessionID str
 		return false, nil
 	}
 
-	// Update last access time and refresh TTL
+	// Update last access time and refresh TTL, keeping the session's other
+	// keys alive with it.
 	now := time.Now().Unix()
-	if err := m.client.Set(ctx, key, now, m.sessionTTL).Err(); err != nil {
+	pipe := m.client.Pipeline()
+	pipe.Set(ctx, key, now, m.sessionTTL)
+	pipe.Expire(ctx, key+":protocol", m.sessionTTL)
+	pipe.Expire(ctx, key+":show_all", m.sessionTTL)
+	pipe.Expire(ctx, key+":caps", m.sessionTTL)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return false, fmt.Errorf("failed to update session: %w", err)
 	}
 
@@ -127,12 +150,35 @@ func (m *RedisSessionManager) DeleteSession(ctx context.Context, sessionID strin
 	pipe.Del(ctx, key)
 	pipe.Del(ctx, protoKey)
 	pipe.Del(ctx, showAllKey)
+	pipe.Del(ctx, key+":caps")
 
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("failed to delete session: %w", err)
 	}
 
 	return nil
+}
+
+// SessionCapabilities returns the protocol and capabilities kept for a
+// session (SessionCapabilityStore).
+func (m *RedisSessionManager) SessionCapabilities(ctx context.Context, sessionID string) (string, map[string]any, error) {
+	key := fmt.Sprintf("mcp:session:%s", sessionID)
+	protocol, err := m.client.Get(ctx, key+":protocol").Result()
+	if err != nil && err != redis.Nil {
+		return "", nil, fmt.Errorf("failed to get session protocol: %w", err)
+	}
+	raw, err := m.client.Get(ctx, key+":caps").Bytes()
+	if err == redis.Nil {
+		return protocol, nil, nil
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to get session capabilities: %w", err)
+	}
+	var caps map[string]any
+	if err := json.Unmarshal(raw, &caps); err != nil {
+		return "", nil, fmt.Errorf("failed to decode session capabilities: %w", err)
+	}
+	return protocol, caps, nil
 }
 
 func (m *RedisSessionManager) CleanupExpiredSessions(ctx context.Context, maxIdleTime time.Duration) error {

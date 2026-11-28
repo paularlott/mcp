@@ -104,11 +104,43 @@ instead (they just can't be asked), while a client that uses the session it
 was given at `initialize` gets elicitation. An id that isn't a valid session
 still gets 404.
 
-**Deploying several instances.** The client's response arrives as a separate
-POST and must reach the instance that holds the waiting handler: use sticky
-routing on `MCP-Session-Id`. The capabilities a client declared are kept in
-memory by the instance that served its `initialize`, so a request that lands
-on another instance sees elicitation as unsupported.
+**Deploying several instances.** Two things must hold across instances:
+
+- *Any instance can ask.* A session manager that implements
+  `SessionCapabilityStore`, as `JWTSessionManager` does, keeps what the
+  client declared it can be asked in the session itself (signed into the
+  token), so an instance can ask the client even though its `initialize`,
+  which carries no session id yet, went to another one. Give every instance
+  the same JWT signing key. With a session manager that doesn't keep
+  capabilities, only the instance that served `initialize` can ask.
+- *The answer reaches the waiting handler.* The client answers with a
+  separate POST. Either route by `MCP-Session-Id` (for example by hashing
+  it), so every request of a session reaches the same instance, or set an
+  answer relay so any instance can take the answer:
+
+```go
+// On every instance: publish answers this instance isn't waiting for...
+server.SetAnswerRelay(func(ctx context.Context, a mcp.RelayedAnswer) {
+    payload, _ := json.Marshal(a)
+    go bus.Publish(context.Background(), payload) // e.g. Redis pub/sub
+})
+// ...and deliver the ones the others publish.
+bus.Subscribe(func(payload []byte) {
+    var a mcp.RelayedAnswer
+    if json.Unmarshal(payload, &a) == nil {
+        server.DeliverRelayedAnswer(a) // false unless this instance is waiting for it
+    }
+})
+```
+
+  The relay is called only for an answer no handler on this instance is
+  waiting for, before the client is sent its `202`, so it must not block
+  (publish from a goroutine; the request's context ends with the request).
+  `DeliverRelayedAnswer`
+  gives it to the waiting handler only if the session, the request id and the
+  principal that answered all match, so a stray or forged message is
+  ignored. A `RelayedAnswer` carries the user's answer: pass it on, don't
+  store or log it. `SetAnswerRelay(nil)` stops relaying.
 
 ### 2026-07-28: InputRequiredResult (multi round-trip requests)
 

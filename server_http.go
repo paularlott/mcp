@@ -585,7 +585,15 @@ func (s *Server) handleInitialize(w http.ResponseWriter, r *http.Request, req *M
 	// Generate and store session if session management is enabled
 	sm := s.getSessionManager()
 	if sm != nil {
-		sessionID, err := sm.CreateSession(r.Context(), protocolVersion, showAll)
+		var sessionID string
+		var err error
+		if store, ok := sm.(SessionCapabilityStore); ok {
+			// Keep what the client can be asked with the session, so any
+			// instance that receives it can ask (see httpPeer).
+			sessionID, err = store.CreateSessionWithCapabilities(r.Context(), protocolVersion, showAll, params.Capabilities)
+		} else {
+			sessionID, err = sm.CreateSession(r.Context(), protocolVersion, showAll)
+		}
 		if err != nil {
 			s.sendMCPError(w, req.ID, ErrorCodeInternalError, "Failed to create session", nil)
 			return

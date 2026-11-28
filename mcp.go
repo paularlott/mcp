@@ -113,6 +113,7 @@ type Server struct {
 	stateTTL         time.Duration
 	peersMu          sync.Mutex
 	peers            map[string]*clientPeer
+	relay            func(ctx context.Context, answer RelayedAnswer) // SetAnswerRelay
 
 	// janitor sweeps per-session state of sessions that went away without
 	// ending (janitor.go); armed only while there is some.

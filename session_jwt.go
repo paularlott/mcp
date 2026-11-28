@@ -31,6 +31,30 @@ type SessionManager interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
 
+// SessionCapabilityStore is implemented by a SessionManager that keeps, with
+// the session, what the client declared it can be asked (its elicitation
+// capability) and its protocol revision. With it, any instance that receives
+// a session can ask that client questions mid-call (2025-06-18/2025-11-25),
+// not only the one that served its initialize; the client's answer must still
+// reach the instance asking, so route by MCP-Session-Id. JWTSessionManager
+// implements it, as does the Redis reference implementation (session_redis.go).
+type SessionCapabilityStore interface {
+	// CreateSessionWithCapabilities is CreateSession that also keeps
+	// capabilities (only the elicitation capability is kept).
+	CreateSessionWithCapabilities(ctx context.Context, protocolVersion string, showAll bool, capabilities map[string]any) (sessionID string, err error)
+	// SessionCapabilities returns what CreateSessionWithCapabilities kept;
+	// capabilities is nil when nothing was kept.
+	SessionCapabilities(ctx context.Context, sessionID string) (protocolVersion string, capabilities map[string]any, err error)
+}
+
+// sessionCapabilities is the part of a client's capabilities a session keeps.
+func sessionCapabilities(capabilities map[string]any) map[string]any {
+	if e, ok := capabilities["elicitation"]; ok {
+		return map[string]any{"elicitation": e}
+	}
+	return nil
+}
+
 // ErrSessionRevocationUnsupported is returned by a SessionManager whose
 // sessions cannot be ended before they expire (JWTSessionManager). The HTTP
 // transport answers a client's DELETE with 405 then, as the Streamable HTTP
@@ -58,6 +82,9 @@ type jwtClaims struct {
 	// ID (jti) makes every session id globally unique, as the spec asks:
 	// without it two sessions created in the same second are the same token.
 	ID string `json:"jti,omitempty"`
+	// Caps is what the client declared it can be asked (see
+	// SessionCapabilityStore).
+	Caps map[string]any `json:"caps,omitempty"`
 }
 
 // NewJWTSessionManager creates a new JWT-based session manager
@@ -94,6 +121,12 @@ func NewJWTSessionManagerWithAutoKey(ttl time.Duration) (*JWTSessionManager, err
 
 // CreateSession generates a new JWT session token
 func (m *JWTSessionManager) CreateSession(ctx context.Context, protocolVersion string, showAll bool) (string, error) {
+	return m.CreateSessionWithCapabilities(ctx, protocolVersion, showAll, nil)
+}
+
+// CreateSessionWithCapabilities is CreateSession that also signs the client's
+// elicitation capability into the token (SessionCapabilityStore).
+func (m *JWTSessionManager) CreateSessionWithCapabilities(ctx context.Context, protocolVersion string, showAll bool, capabilities map[string]any) (string, error) {
 	now := time.Now()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -105,6 +138,7 @@ func (m *JWTSessionManager) CreateSession(ctx context.Context, protocolVersion s
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(m.ttl).Unix(),
 		ID:        base64.RawURLEncoding.EncodeToString(nonce),
+		Caps:      sessionCapabilities(capabilities),
 	}
 
 	// Create JWT: header.payload.signature
@@ -190,6 +224,24 @@ func (m *JWTSessionManager) GetShowAll(ctx context.Context, sessionID string) (b
 	}
 
 	return claims.ShowAll, nil
+}
+
+// SessionCapabilities returns the protocol and capabilities signed into a
+// valid session token (SessionCapabilityStore).
+func (m *JWTSessionManager) SessionCapabilities(ctx context.Context, sessionID string) (string, map[string]any, error) {
+	if ok, _ := m.ValidateSession(ctx, sessionID); !ok {
+		return "", nil, fmt.Errorf("invalid session")
+	}
+	parts := strings.Split(sessionID, ".")
+	claimsJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to decode claims: %w", err)
+	}
+	var claims jwtClaims
+	if err := json.Unmarshal(claimsJSON, &claims); err != nil {
+		return "", nil, fmt.Errorf("failed to unmarshal claims: %w", err)
+	}
+	return claims.Protocol, claims.Caps, nil
 }
 
 // DeleteSession reports ErrSessionRevocationUnsupported: a JWT session

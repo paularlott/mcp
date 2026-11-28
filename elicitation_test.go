@@ -355,7 +355,7 @@ func TestElicitLegacyHTTP_TimeoutAndSessionScope(t *testing.T) {
 	if err := <-errs; !errors.Is(err, ErrElicitationTimeout) {
 		t.Fatalf("err = %v", err)
 	}
-	if p := s.httpPeer(c.sid); p == nil || pendingCount(p) != 0 {
+	if p := s.httpPeer(context.Background(), c.sid); p == nil || pendingCount(p) != 0 {
 		t.Fatalf("pending responses not cleaned up: %v", p)
 	}
 	c.respond(req["id"], map[string]any{"action": "accept", "content": map[string]any{"name": "late"}}) // dropped, still 202
@@ -387,7 +387,7 @@ func TestElicitLegacyHTTP_Cancellation(t *testing.T) {
 		}
 	}
 	time.Sleep(10 * time.Millisecond)
-	if p := s.httpPeer(c.sid); p == nil || pendingCount(p) != 0 {
+	if p := s.httpPeer(context.Background(), c.sid); p == nil || pendingCount(p) != 0 {
 		t.Fatal("pending responses not cleaned up")
 	}
 	c.respond(req["id"], map[string]any{"action": "cancel"})
