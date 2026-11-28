@@ -130,6 +130,27 @@ func (h *notificationHub) touchSessionResourcesLocked(sessionID string) {
 	}
 }
 
+// sweepSessionResources prunes idle sessions' subscriptions now, whatever
+// the time since the last prune, and reports how many sessions are left.
+func (h *notificationHub) sweepSessionResources(now time.Time) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lastResourcePrune = time.Time{}
+	h.pruneSessionResourcesLocked(now)
+	return len(h.sessionResources)
+}
+
+// streamingSessions is the set of sessions with a GET stream open.
+func (h *notificationHub) streamingSessions() map[string]bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]bool, len(h.bySession))
+	for id := range h.bySession {
+		out[id] = true
+	}
+	return out
+}
+
 // pruneSessionResourcesLocked drops the subscriptions of sessions with no GET
 // stream open that have been idle for resourceSubscriptionIdleTTL, at most
 // once a minute.
@@ -237,6 +258,8 @@ func (s *Server) handleResourcesSubscribe(w http.ResponseWriter, r *http.Request
 	} else if !s.notifications.subscribeSessionResource(sessionID, params.URI) {
 		s.sendMCPError(w, req.ID, ErrorCodeInvalidParams, "Too many resource subscriptions", map[string]any{"uri": params.URI, "limit": maxResourceSubscriptions})
 		return
+	} else {
+		s.armJanitor() // sweeps the subscription once the session goes idle
 	}
 	s.sendMCPResponse(w, req.ID, map[string]any{})
 }

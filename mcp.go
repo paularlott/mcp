@@ -114,6 +114,12 @@ type Server struct {
 	peersMu          sync.Mutex
 	peers            map[string]*clientPeer
 
+	// janitor sweeps per-session state of sessions that went away without
+	// ending (janitor.go); armed only while there is some.
+	janitorMu        sync.Mutex
+	janitor          *time.Timer
+	janitorLastSweep time.Time // after Shutdown: the last in-line sweep
+
 	name                   string
 	version                string
 	instructions           string

@@ -854,6 +854,7 @@ func writeSSEData(w http.ResponseWriter, v any) error {
 // is safe to call multiple times or on a server with no open subscriptions.
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
+	s.stopJanitor()
 }
 
 // handleSubscriptionsListen serves subscriptions/listen: the Modern-era

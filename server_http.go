@@ -737,6 +737,7 @@ func (s *Server) checkSession(ctx context.Context, r *http.Request) (showAll, ok
 	if !valid {
 		return false, false, http.StatusNotFound, "Session not found"
 	}
+	s.touchHTTPPeer(sessionID) // a live session keeps its elicitation peer
 	showAll, _ = sm.GetShowAll(ctx, sessionID)
 	return showAll, true, 0, ""
 }
