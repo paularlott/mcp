@@ -73,11 +73,22 @@ func (s *Server) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Unsupported MCP-Protocol-Version", http.StatusBadRequest)
 			return
 		}
+		sessionID := r.Header.Get(headerSessionID)
+		if sessionID == "" {
+			// Even with optional sessions there is nothing to end.
+			http.Error(w, "MCP-Session-Id header required", http.StatusBadRequest)
+			return
+		}
 		if _, ok, status, message := s.checkSession(r.Context(), r); !ok {
 			http.Error(w, message, status)
 			return
 		}
-		if err := sm.DeleteSession(r.Context(), r.Header.Get(headerSessionID)); err != nil {
+		// The client is done with the session: drop what the server keeps for
+		// it now, whether or not the session manager can revoke the id itself
+		// (a JWT session can't, and simply expires).
+		s.forgetHTTPPeer(sessionID)
+		s.notifications.dropSessionResources(sessionID)
+		if err := sm.DeleteSession(r.Context(), sessionID); err != nil {
 			if errors.Is(err, ErrSessionRevocationUnsupported) {
 				w.Header().Set("Allow", "POST, GET, OPTIONS")
 				http.Error(w, "Session termination not supported", http.StatusMethodNotAllowed)
@@ -86,10 +97,6 @@ func (s *Server) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("Failed to delete session: %v", err), http.StatusInternalServerError)
 			return
 		}
-		s.forgetHTTPPeer(r.Header.Get(headerSessionID))
-
-		// The session is gone, and its resource subscriptions with it.
-		s.notifications.dropSessionResources(r.Header.Get(headerSessionID))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -305,8 +312,9 @@ func (s *Server) legacyPreflight(w http.ResponseWriter, r *http.Request, id any)
 		return r, false
 	} else if showAll {
 		r = r.WithContext(WithShowAllTools(r.Context()))
-	} else if sm := s.getSessionManager(); sm == nil {
-		// No session management - check header/query on each request
+	} else if sm := s.getSessionManager(); sm == nil || r.Header.Get(headerSessionID) == "" {
+		// No session (none managed, or optional and not sent) - check
+		// header/query on each request
 		if GetShowAllFromRequest(r) {
 			r = r.WithContext(WithShowAllTools(r.Context()))
 		}
@@ -728,6 +736,9 @@ func (s *Server) checkSession(ctx context.Context, r *http.Request) (showAll, ok
 	}
 	sessionID := r.Header.Get(headerSessionID)
 	if sessionID == "" {
+		if s.getSessionsOptional() {
+			return false, true, 0, "" // anonymous, as with no session manager
+		}
 		return false, false, http.StatusBadRequest, "MCP-Session-Id header required"
 	}
 	valid, err := sm.ValidateSession(ctx, sessionID)

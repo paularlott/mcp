@@ -97,6 +97,13 @@ the client answers.
   its stream), `Elicit` returns the context's error and the waiting request is
   cleaned up. A response that arrives afterwards is dropped.
 
+**Optional sessions.** Requiring a session refuses (400) any request
+without an `MCP-Session-Id`, which breaks simple callers that never
+`initialize`. `server.SetSessionsOptional(true)` serves those anonymously
+instead (they just can't be asked), while a client that uses the session it
+was given at `initialize` gets elicitation. An id that isn't a valid session
+still gets 404.
+
 **Deploying several instances.** The client's response arrives as a separate
 POST and must reach the instance that holds the waiting handler: use sticky
 routing on `MCP-Session-Id`. The capabilities a client declared are kept in

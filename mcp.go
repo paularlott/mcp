@@ -131,6 +131,7 @@ type Server struct {
 	nativeToolCache        []MCPTool                    // Native tools (visible in tools/list)
 	mu                     sync.RWMutex
 	sessionManager         SessionManager                 // Pluggable session management
+	sessionsOptional       bool                           // SetSessionsOptional: serve requests without MCP-Session-Id anonymously
 	internalRegistry       *internalRegistry              // Registry for discoverable tools (searchable)
 	hasDiscoverableTools   bool                           // Track if any discoverable tools exist (local or remote)
 	resources              map[string]*registeredResource // Static resources keyed by URI
@@ -380,6 +381,28 @@ func executeToolArguments(raw map[string]any) (string, map[string]any, error) {
 }
 
 // getSessionManager returns the session manager under read lock
+// SetSessionsOptional makes sessions optional (with a session manager set,
+// on the Legacy HTTP transport). initialize still creates a session and a
+// client that sends its MCP-Session-Id gets everything sessions bring
+// (elicitation mid-call, resource subscriptions, its stored show-all flag);
+// a request without one is served anonymously, as with no session manager,
+// instead of being refused with 400. A request carrying an id that is not a
+// valid session still gets 404, so a client whose session expired starts a
+// new one. The spec lets a server choose whether to require session ids;
+// this suits a server whose callers include simple scripts that never
+// initialize. Default false: sessions are required.
+func (s *Server) SetSessionsOptional(optional bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionsOptional = optional
+}
+
+func (s *Server) getSessionsOptional() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sessionsOptional
+}
+
 func (s *Server) getSessionManager() SessionManager {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
