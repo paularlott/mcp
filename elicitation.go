@@ -728,33 +728,19 @@ func (s *Server) sweepHTTPPeers(now time.Time) int {
 	return len(s.peers)
 }
 
-func (s *Server) httpPeer(ctx context.Context, scope string) *clientPeer {
+func (s *Server) httpPeer(scope string) *clientPeer {
 	if scope == "" {
 		return nil // no session: see httpPeerScope
 	}
 	s.peersMu.Lock()
+	defer s.peersMu.Unlock()
 	p := s.peers[scope]
-	s.peersMu.Unlock()
 	if p != nil {
 		p.mu.Lock()
 		p.seen = time.Now()
 		p.mu.Unlock()
-		return p
 	}
-	// A session that began on another instance: rebuild what its client
-	// declared from the session itself, when the session manager keeps it.
-	store, ok := s.getSessionManager().(SessionCapabilityStore)
-	if !ok {
-		return nil
-	}
-	version, caps, err := store.SessionCapabilities(ctx, scope)
-	if err != nil || caps == nil {
-		return nil
-	}
-	s.recordHTTPPeer(scope, version, caps)
-	s.peersMu.Lock()
-	defer s.peersMu.Unlock()
-	return s.peers[scope]
+	return p
 }
 
 func (s *Server) forgetHTTPPeer(scope string) {
@@ -765,72 +751,14 @@ func (s *Server) forgetHTTPPeer(scope string) {
 
 // deliverHTTPResponse routes a client's JSON-RPC response POST (an id and no
 // method) to the handler waiting for it in the same session, when it comes
-// from the same authenticated principal. An answer nobody here waits for goes
-// to the answer relay, when one is set (SetAnswerRelay).
+// from the same authenticated principal.
 func (s *Server) deliverHTTPResponse(r *http.Request, id any, raw []byte) {
-	scope := s.httpPeerScope(r)
-	if scope == "" {
-		return
-	}
-	principal := principalOf(r.Context())
-	key, _ := json.Marshal(id)
-	if p := s.httpPeer(r.Context(), scope); p != nil && p.deliver(string(key), principal, raw) {
-		return
-	}
-	if relay := s.answerRelay(); relay != nil {
-		relay(r.Context(), RelayedAnswer{SessionID: scope, Principal: principal, Message: append(json.RawMessage(nil), raw...)})
-	}
-}
-
-// RelayedAnswer is a client's answer to a question (a JSON-RPC response to
-// elicitation/create) that reached an instance not waiting for it.
-type RelayedAnswer struct {
-	SessionID string          `json:"session_id"`
-	Principal string          `json:"principal,omitempty"` // the authenticated caller it came from (TokenInfo Subject)
-	Message   json.RawMessage `json:"message"`             // the JSON-RPC response as received
-}
-
-// SetAnswerRelay passes on a client's answer that reached this instance while
-// the question is waiting on another, as can happen behind a load balancer
-// that doesn't route by MCP-Session-Id (2025-06-18/2025-11-25). The
-// application sends it to the other instances, for example over Redis
-// pub/sub, and each hands it to DeliverRelayedAnswer; only the instance
-// waiting for it accepts it. fn must not block. Pass nil to stop relaying.
-func (s *Server) SetAnswerRelay(fn func(ctx context.Context, answer RelayedAnswer)) {
-	s.peersMu.Lock()
-	defer s.peersMu.Unlock()
-	s.relay = fn
-}
-
-func (s *Server) answerRelay() func(ctx context.Context, answer RelayedAnswer) {
-	s.peersMu.Lock()
-	defer s.peersMu.Unlock()
-	return s.relay
-}
-
-// DeliverRelayedAnswer hands an answer another instance relayed to the
-// question waiting for it here. It reports whether one was: false when no
-// question of that session and id waits here, or the answer comes from
-// another principal. It is never relayed on.
-func (s *Server) DeliverRelayedAnswer(answer RelayedAnswer) bool {
-	var head struct {
-		ID json.RawMessage `json:"id"`
-	}
-	if json.Unmarshal(answer.Message, &head) != nil || len(head.ID) == 0 {
-		return false
-	}
-	var id any
-	if json.Unmarshal(head.ID, &id) != nil {
-		return false
-	}
-	key, _ := json.Marshal(id)
-	s.peersMu.Lock()
-	p := s.peers[answer.SessionID]
-	s.peersMu.Unlock()
+	p := s.httpPeer(s.httpPeerScope(r))
 	if p == nil {
-		return false
+		return
 	}
-	return p.deliver(string(key), answer.Principal, answer.Message)
+	key, _ := json.Marshal(id)
+	p.deliver(string(key), principalOf(r.Context()), raw)
 }
 
 // newServerRequestID returns an id for a server-to-client request. It is
@@ -1202,7 +1130,7 @@ func (s *Server) httpElicitation(r *http.Request, req *MCPRequest) (context.Cont
 	// legacyPreflight has checked the header names a supported revision;
 	// absent, it means 2025-03-26, which has no elicitation.
 	version, _ := negotiateProtocolVersion(r.Header.Get(headerProtocolVersion), "2025-03-26")
-	return s.beginElicitation(r.Context(), req.Method, nil, false, version, s.httpPeer(r.Context(), s.httpPeerScope(r)))
+	return s.beginElicitation(r.Context(), req.Method, nil, false, version, s.httpPeer(s.httpPeerScope(r)))
 }
 
 // stdioElicitation is beginElicitation for a stdio request.
