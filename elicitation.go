@@ -274,6 +274,55 @@ func ElicitationSupported(ctx context.Context) bool {
 	return run.legacy.supported()
 }
 
+// Remember keeps value for the next run of the same request, so work a
+// handler does before Elicit (a slow lookup, a model call) need not be done
+// again when the 2026-07-28 retry re-runs it: Recall reads it back.
+//
+// The value is encoded as JSON and travels in requestState, so it reaches
+// the next run on whichever instance serves the retry (with a shared
+// SetRequestStateKey), and only the same request from the same principal
+// can bring it back. It is signed, not encrypted: the client can read it,
+// so keep only what the client may see, and keep it small, since it is sent
+// back with every retry. It lasts for the rest of the request's rounds and
+// is dropped once the request completes; Remember under the same name again
+// to replace it.
+//
+// It returns ErrElicitationUnsupported when there will be no retry to carry
+// it to: a 2025-x request (which elicits mid-call), a 2026-07-28 client that
+// declared no elicitation, or a call outside a request.
+func Remember(ctx context.Context, name string, value any) error {
+	if name == "" {
+		return errors.New("mcp: Remember needs a name")
+	}
+	run := elicitationFrom(ctx)
+	if run == nil || run.mrtr == nil || !formElicitationDeclared(run.mrtr.caps) {
+		return ErrElicitationUnsupported
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("mcp: Remember %q: %w", name, err)
+	}
+	run.remember(rememberSlot(name), raw)
+	return nil
+}
+
+// Recall reads into v what an earlier run of this request kept under name
+// with Remember. It reports false, leaving v alone, when nothing was kept:
+// the first run, another revision, or a call outside a request.
+func Recall(ctx context.Context, name string, v any) (bool, error) {
+	raw, ok := elicitationFrom(ctx).recall(rememberSlot(name))
+	if !ok {
+		return false, nil
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return false, fmt.Errorf("mcp: Recall %q: %w", name, err)
+	}
+	return true, nil
+}
+
+// rememberSlot keeps Remember's names apart from federated calls' slots.
+func rememberSlot(name string) string { return "kept:" + name }
+
 type elicitationKey struct{}
 
 func withElicitation(ctx context.Context, run *elicitationRun) context.Context {

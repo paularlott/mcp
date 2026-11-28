@@ -161,6 +161,32 @@ res, err := mcp.ElicitAll(ctx,
 On 2026-07-28 both go into one `InputRequiredResult`; on 2025-x they are asked
 in turn.
 
+**Keeping work across the retry.** Work done before `Elicit` that you would
+rather not repeat (a slow lookup, a model call) can be kept for the next run
+with `Remember` and read back with `Recall`:
+
+```go
+var draft Draft
+found, err := mcp.Recall(ctx, "draft", &draft)
+if err != nil {
+    return nil, err
+}
+if !found {
+    draft = buildDraft(ctx, req) // the expensive part
+    _ = mcp.Remember(ctx, "draft", draft)
+}
+res, err := mcp.Elicit(ctx, mcp.ElicitForm{Key: "confirm", Message: draft.Summary(), Schema: confirmSchema})
+```
+
+The value is JSON-encoded into `requestState`, so it reaches the next run on
+any instance that shares the state key, and only the same request from the
+same principal can bring it back. It lasts for the rest of the request's
+rounds. It is signed, not encrypted: keep only what the client may see, and
+keep it small, since the client sends it back on every retry. `Remember`
+returns `ErrElicitationUnsupported` when there will be no retry to carry it
+to (2025-x, or a client that declared no elicitation); `Recall` then reports
+false, so the code above simply does the work each time.
+
 **What the library enforces:**
 
 - The client is only asked when the request's `_meta` `clientCapabilities`
