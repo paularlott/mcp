@@ -727,6 +727,7 @@ type OAuth2Option func(*oauth2Options)
 type oauth2Options struct {
 	resource string
 	onToken  func(accessToken, refreshToken string)
+	client   *http.Client
 }
 
 // WithResource sends resource as the resource parameter (RFC 8707) in token requests, so tokens are issued for that
@@ -742,6 +743,12 @@ func WithResource(resource string) OAuth2Option {
 // (the old one when the server did not rotate it).
 func WithTokenUpdate(fn func(accessToken, refreshToken string)) OAuth2Option {
 	return func(o *oauth2Options) { o.onToken = fn }
+}
+
+// WithHTTPClient uses client for the token requests; http.DefaultClient when nil or not given. Requests to the MCP
+// server use the client's own pool (NewClientWithPool).
+func WithHTTPClient(client *http.Client) OAuth2Option {
+	return func(o *oauth2Options) { o.client = client }
 }
 
 // OAuth2Auth implements OAuth2 authentication backed by a token endpoint.
@@ -775,8 +782,12 @@ func NewOAuth2Auth(clientID, clientSecret, tokenURL string, scopes []string, opt
 	if o.resource != "" {
 		cfg.EndpointParams = url.Values{"resource": {o.resource}}
 	}
+	ctx := context.Background()
+	if o.client != nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, o.client)
+	}
 	return &OAuth2Auth{
-		source:  tokenSourceFunc(func() (*oauth2.Token, error) { return cfg.Token(context.Background()) }),
+		source:  tokenSourceFunc(func() (*oauth2.Token, error) { return cfg.Token(ctx) }),
 		onToken: o.onToken,
 	}
 }
@@ -790,9 +801,12 @@ func NewOAuth2RefreshTokenAuth(tokenURL, clientID, accessToken, refreshToken str
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.client == nil {
+		o.client = http.DefaultClient
+	}
 	a := &OAuth2Auth{
 		source: &refreshTokenSource{
-			client:       http.DefaultClient,
+			client:       o.client,
 			tokenURL:     tokenURL,
 			clientID:     clientID,
 			resource:     o.resource,

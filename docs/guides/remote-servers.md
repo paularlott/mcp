@@ -580,6 +580,10 @@ authorization servers rotate the refresh token on each refresh and refuse
 the old one (some end the whole grant when it comes back), so if you keep
 tokens across restarts, store the ones `WithTokenUpdate` gives you.
 
+Token requests use `http.DefaultClient`; `mcp.WithHTTPClient(client)` gives
+another. Requests to the MCP server itself use the client's pool, set with
+`mcp.NewClientWithPool`.
+
 `RegisterOAuthClientWithClient` takes your own `*http.Client`. A
 registration answered with anything but 2xx is an error naming the server's
 `error` and `error_description`.

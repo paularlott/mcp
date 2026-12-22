@@ -105,3 +105,37 @@ func TestOAuth2Auth_RefusedAfterRefreshIsBounded(t *testing.T) {
 		t.Errorf("refreshes = %d, want 1 to %d", rs.refreshes, 2*maxAuthorizationRetries)
 	}
 }
+
+type countingTransport struct{ requests int }
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.requests++
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// Token requests go through the caller's HTTP client, with either grant; none given is http.DefaultClient.
+func TestOAuth2Auth_WithHTTPClient(t *testing.T) {
+	for name, newAuth := range map[string]func(tokenURL string, opts ...OAuth2Option) *OAuth2Auth{
+		"refresh token": func(u string, opts ...OAuth2Option) *OAuth2Auth {
+			return NewOAuth2RefreshTokenAuth(u, "client-id", "", "refresh", opts...)
+		},
+		"client credentials": func(u string, opts ...OAuth2Option) *OAuth2Auth {
+			return NewOAuth2Auth("client-id", "secret", u, nil, opts...)
+		},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"new","token_type":"Bearer"}`))
+		}))
+		defer srv.Close()
+		transport := &countingTransport{}
+		for _, client := range []*http.Client{{Transport: transport}, nil} {
+			if header, err := newAuth(srv.URL, WithHTTPClient(client)).GetAuthHeader(); err != nil || header != "Bearer new" {
+				t.Errorf("%s: header %q, error %v", name, header, err)
+			}
+		}
+		if transport.requests != 1 {
+			t.Errorf("%s: the client given made %d requests, want 1", name, transport.requests)
+		}
+	}
+}
